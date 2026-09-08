@@ -22,9 +22,11 @@ Your PHP side then calls it like any other HTTP API, e.g. with cURL:
 """
 
 import logging
+import os
 import threading
 from typing import Dict, List
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
@@ -32,15 +34,26 @@ from pydantic import BaseModel, Field
 
 from main import build_qa_chain
 
+load_dotenv()
+
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title="SolveSchools AI Assistant")
 
-# Lets a browser-based frontend call this API directly if you ever need
-# that. Tighten allow_origins to your real domain(s) before going live.
+# Since the browser calls this API directly (not proxied through PHP),
+# CORS must explicitly allow SolveSchools' own domain(s). Read from .env
+# so this same committed code works locally and on the VPS without any
+# code edits — only the .env file differs between environments (and .env
+# is never committed to git).
+#
+# .env should contain something like:
+#   ALLOWED_ORIGINS=http://localhost:8080,https://www.yourschoolsite.com
+_raw_origins = os.getenv("ALLOWED_ORIGINS", "http://localhost,http://localhost:8080,//https://solveschools.com.ng")
+ALLOWED_ORIGINS = [origin.strip() for origin in _raw_origins.split(",") if origin.strip()]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
