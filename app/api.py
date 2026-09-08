@@ -1,0 +1,119 @@
+"""
+api.py
+
+FastAPI wrapper exposing the RAG assistant as an HTTP endpoint that your
+PHP backend (SolveSchools) can call over the network.
+
+Run it with:
+    uvicorn api:app --host 0.0.0.0 --port 8000
+
+Your PHP side then calls it like any other HTTP API, e.g. with cURL:
+
+    $ch = curl_init("http://<this-service-host>:8000/ask");
+    curl_setopt($ch, CURLOPT_POST, true);
+    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+    curl_setopt($ch, CURLOPT_HTTPHEADER, ["Content-Type: application/json"]);
+    curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode([
+        "question"   => "which setting should I do first?",
+        "session_id" => "user-123",   // stable per logged-in user/conversation
+    ]));
+    $response = json_decode(curl_exec($ch), true);
+    echo $response["answer"];
+"""
+
+import logging
+import threading
+from typing import Dict, List
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from pydantic import BaseModel, Field
+
+from main import build_qa_chain
+
+logger = logging.getLogger(__name__)
+
+app = FastAPI(title="SolveSchools AI Assistant")
+
+# Lets a browser-based frontend call this API directly if you ever need
+# that. Tighten allow_origins to your real domain(s) before going live.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Built once at process startup, reused for every request — NOT rebuilt
+# per-question. Rebuilding the whole pipeline per request would re-check
+# every file's hash and be far too slow for an HTTP endpoint.
+qa_chain = None
+
+# Per-session conversation memory: {session_id: [HumanMessage, AIMessage, ...]}
+# IMPORTANT: this is in-memory only. It resets if this process restarts,
+# and won't be shared across multiple worker processes/machines. Fine for
+# a single-instance deployment; see the note at the bottom of this file
+# for what to do once you need to scale past one process.
+_session_histories: Dict[str, List[BaseMessage]] = {}
+_history_lock = threading.Lock()
+
+MAX_HISTORY_MESSAGES = 20  # keep last N messages per session, bounds memory + token cost
+
+
+class AskRequest(BaseModel):
+    question: str = Field(..., min_length=1, description="The user's question")
+    session_id: str = Field(..., min_length=1, description="Stable ID per user/conversation")
+
+
+class AskResponse(BaseModel):
+    answer: str
+    session_id: str
+
+
+@app.on_event("startup")
+def _startup() -> None:
+    global qa_chain
+    logger.info("Building QA chain at startup...")
+    qa_chain = build_qa_chain()
+    logger.info("QA chain ready. API is live.")
+
+
+@app.get("/health")
+def health() -> dict:
+    """PHP can poll this to confirm the service is up before sending real traffic."""
+    return {"status": "ok", "ready": qa_chain is not None}
+
+
+@app.post("/ask", response_model=AskResponse)
+def ask(payload: AskRequest) -> AskResponse:
+    if qa_chain is None:
+        raise HTTPException(status_code=503, detail="Assistant is still starting up. Try again shortly.")
+
+    with _history_lock:
+        history_snapshot = list(_session_histories.get(payload.session_id, []))
+
+    try:
+        result = qa_chain.invoke({"input": payload.question, "chat_history": history_snapshot})
+    except Exception:
+        logger.exception("Error answering question for session %s", payload.session_id)
+        raise HTTPException(status_code=500, detail="Something went wrong answering that question.")
+
+    answer = result["answer"]
+
+    with _history_lock:
+        history = _session_histories.setdefault(payload.session_id, [])
+        history.append(HumanMessage(content=payload.question))
+        history.append(AIMessage(content=answer))
+        if len(history) > MAX_HISTORY_MESSAGES:
+            _session_histories[payload.session_id] = history[-MAX_HISTORY_MESSAGES:]
+
+    return AskResponse(answer=answer, session_id=payload.session_id)
+
+
+@app.delete("/sessions/{session_id}")
+def clear_session(session_id: str) -> dict:
+    """Call this when a user logs out / ends a chat, to free memory and start fresh next time."""
+    with _history_lock:
+        _session_histories.pop(session_id, None)
+    return {"cleared": session_id}
