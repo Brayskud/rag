@@ -53,9 +53,14 @@ ALLOWED_ORIGINS = [origin.strip() for origin in _raw_origins.split(",") if origi
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=ALLOWED_ORIGINS,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=[
+        "https://solveschools.com.ng",
+        "https://www.solveschools.com.ng",
+    ],
+    allow_origin_regex=r"^https://[a-zA-Z0-9-]+\.solveschools\.com\.ng$",
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization"],
+    allow_credentials=False,
 )
 
 # Built once at process startup, reused for every request — NOT rebuilt
