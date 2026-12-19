@@ -27,12 +27,13 @@ import threading
 from typing import Dict, List
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from pydantic import BaseModel, Field
+import secrets
+from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
+from main import build_qa_chain, get_pipeline
 
-from main import build_qa_chain
 
 load_dotenv()
 
@@ -48,15 +49,15 @@ app = FastAPI(title="SolveSchools AI Assistant")
 #
 # .env should contain something like:
 #   ALLOWED_ORIGINS=http://localhost:8080,https://www.yourschoolsite.com
-_raw_origins = os.getenv("ALLOWED_ORIGINS", "http://localhost,http://localhost:8080,//https://solveschools.com.ng")
-ALLOWED_ORIGINS = [origin.strip() for origin in _raw_origins.split(",") if origin.strip()]
+_raw_origins = os.getenv(
+    "ALLOWED_ORIGINS",
+    "http://localhost,http://localhost:8080,https://solveschools.com.ng,https://www.solveschools.com.ng",
+)
+ALLOWED_ORIGINS = [o.strip().rstrip("/") for o in _raw_origins.split(",") if o.strip()]
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "https://solveschools.com.ng",
-        "https://www.solveschools.com.ng",
-    ],
+    allow_origins=ALLOWED_ORIGINS,
     allow_origin_regex=r"^https://[a-zA-Z0-9-]+\.solveschools\.com\.ng$",
     allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization"],
@@ -135,3 +136,47 @@ def clear_session(session_id: str) -> dict:
     with _history_lock:
         _session_histories.pop(session_id, None)
     return {"cleared": session_id}
+
+
+# ---------------------------------------------------------------------------
+# Admin endpoints (called server-to-server by the PHP admin panel)
+# ---------------------------------------------------------------------------
+ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "")
+MAX_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MB
+
+
+def require_admin(x_admin_key: str = Header(default="")) -> None:
+    if not ADMIN_API_KEY:
+        raise HTTPException(status_code=503, detail="Admin API is not configured.")
+    if not secrets.compare_digest(x_admin_key.encode(), ADMIN_API_KEY.encode()):
+        raise HTTPException(status_code=401, detail="Unauthorized.")
+
+
+@app.get("/admin/documents", dependencies=[Depends(require_admin)])
+def admin_list_documents() -> dict:
+    return {"documents": get_pipeline().list_documents()}
+
+
+@app.post("/admin/documents", dependencies=[Depends(require_admin)])
+def admin_upload_document(file: UploadFile = File(...)) -> dict:
+    data = file.file.read(MAX_UPLOAD_BYTES + 1)
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="File is too large (max 15 MB).")
+    try:
+        return get_pipeline().save_and_embed(file.filename or "", data)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception:
+        logger.exception("Upload/embedding failed for %s", file.filename)
+        raise HTTPException(status_code=500, detail="Embedding failed. Check the server logs.")
+
+
+@app.delete("/admin/documents/{path:path}", dependencies=[Depends(require_admin)])
+def admin_delete_document(path: str) -> dict:
+    try:
+        get_pipeline().delete_document(path)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"deleted": path}

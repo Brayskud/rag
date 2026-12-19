@@ -23,6 +23,8 @@ import os
 import shutil
 from pathlib import Path
 from typing import Dict, List, Optional
+import re
+import threading
 
 from dotenv import load_dotenv
 from langchain_community.document_loaders import (
@@ -85,6 +87,7 @@ class RAGIngestionPipeline:
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
         self.batch_size = batch_size
+        self._lock = threading.RLock()
 
         # Default to every extension we know how to load.
         self.file_extensions = [ext.lower() for ext in (file_extensions or list(LOADER_REGISTRY))]
@@ -276,6 +279,91 @@ class RAGIngestionPipeline:
         self._vectorstore = vectorstore
         logger.info("Sync complete.")
         return vectorstore
+
+    # ------------------------------------------------------------------ #
+    # Admin operations (used by the admin panel)
+    # ------------------------------------------------------------------ #
+    def _safe_path(self, rel_path: str) -> Path:
+        """Resolve rel_path inside docs_path; reject anything that escapes it."""
+        base = Path(self.docs_path).resolve()
+        target = (base / rel_path).resolve()
+        if base not in target.parents:
+            raise ValueError("Invalid file path")
+        return target
+
+    def list_documents(self) -> List[dict]:
+        with self._lock:
+            manifest = self._load_manifest()
+            result = []
+            for rel_path, abs_path in sorted(self._discover_files().items()):
+                stat = abs_path.stat()
+                record = manifest.get(rel_path)
+                result.append({
+                    "name": rel_path,
+                    "size": stat.st_size,
+                    "modified": int(stat.st_mtime),
+                    "chunks": len(record.get("chunk_ids", [])) if record else 0,
+                    "embedded": bool(record and record.get("hash") == self._hash_file(abs_path)),
+                })
+            return result
+
+    def save_and_embed(self, filename: str, data: bytes) -> dict:
+        name = re.sub(r"[^A-Za-z0-9._ -]", "_", Path(filename).name).strip()
+        ext = Path(name).suffix.lower()
+        if not name or ext not in self.file_extensions:
+            raise ValueError(f"Unsupported file type. Allowed: {', '.join(self.file_extensions)}")
+        if not data:
+            raise ValueError("The uploaded file is empty.")
+
+        with self._lock:
+            target = self._safe_path(name)
+            previous = target.read_bytes() if target.exists() else None
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+
+            try:
+                self.sync()  # embeds only this new/changed file
+                record = self._load_manifest().get(name)
+                if not record or not record.get("chunk_ids"):
+                    raise ValueError(
+                        "No readable text was found in this file (is it a scanned PDF or image-only?)."
+                    )
+            except Exception:
+                self._rollback_upload(name, target, previous)
+                raise
+
+            return {"name": name, "chunks": len(record["chunk_ids"]), "replaced": previous is not None}
+
+    def _rollback_upload(self, name: str, target: Path, previous: Optional[bytes]) -> None:
+        try:
+            if previous is None:
+                target.unlink(missing_ok=True)
+                manifest = self._load_manifest()
+                record = manifest.pop(name, None)
+                if record and record.get("chunk_ids"):
+                    self.vectorstore.delete(ids=record["chunk_ids"])
+                self._save_manifest(manifest)
+            else:
+                target.write_bytes(previous)
+                self.sync()
+        except Exception:
+            logger.exception("Rollback failed for '%s'", name)
+
+    def delete_document(self, rel_path: str) -> None:
+        with self._lock:
+            target = self._safe_path(rel_path)
+            key = str(target.relative_to(Path(self.docs_path).resolve())).replace(os.sep, "/")
+            manifest = self._load_manifest()
+            record = manifest.pop(key, None)
+
+            if record is None and not target.exists():
+                raise FileNotFoundError(rel_path)
+
+            if record and record.get("chunk_ids"):
+                self.vectorstore.delete(ids=record["chunk_ids"])  # embeddings first
+            self._save_manifest(manifest)
+            if target.exists():
+                target.unlink()  # then the original file
 
     def build(self, force_rebuild: bool = False) -> Chroma:
         """

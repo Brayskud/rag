@@ -64,15 +64,26 @@ SYSTEM_PROMPT = (
     "Context:\n{context}"
 )
 
+from typing import Optional
+
+_pipeline: Optional[RAGIngestionPipeline] = None
+
+
+def get_pipeline() -> RAGIngestionPipeline:
+    global _pipeline
+    if _pipeline is None:
+        _pipeline = RAGIngestionPipeline(
+            docs_path=str(DOCS_PATH),
+            persist_directory=str(PERSIST_DIRECTORY),
+            chunk_size=1000,
+            chunk_overlap=150,
+        )
+    return _pipeline
+
 
 def build_qa_chain() -> Runnable:
     """Wire up the ingestion pipeline + history-aware retriever + LLM into a QA chain."""
-    pipeline = RAGIngestionPipeline(
-        docs_path=str(DOCS_PATH),              # folder of .txt/.pdf/.docx files with school content
-        persist_directory=str(PERSIST_DIRECTORY),
-        chunk_size=1000,
-        chunk_overlap=150,
-    )
+    pipeline = get_pipeline()
 
     # Builds the store on first run; on later runs it syncs (only
     # new/changed files get re-embedded) instead of doing it all again.

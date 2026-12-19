@@ -24,5 +24,18 @@
       "manual.docx::19",
       "manual.docx::20"
     ]
+  },
+  "Power_Circuits_Study_Guide.docx": {
+    "hash": "d0c986e2dcce644cb947cec1647ee7f43aa0a4abcd913e50a6bfdc3b8f40e86a",
+    "chunk_ids": [
+      "Power_Circuits_Study_Guide.docx::0",
+      "Power_Circuits_Study_Guide.docx::1",
+      "Power_Circuits_Study_Guide.docx::2",
+      "Power_Circuits_Study_Guide.docx::3",
+      "Power_Circuits_Study_Guide.docx::4",
+      "Power_Circuits_Study_Guide.docx::5",
+      "Power_Circuits_Study_Guide.docx::6",
+      "Power_Circuits_Study_Guide.docx::7"
+    ]
   }
 }
