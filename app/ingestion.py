@@ -9,6 +9,12 @@ Usage from another file (e.g. main.py):
     vectorstore = pipeline.build()          # builds fresh, or loads existing store
     retriever = pipeline.as_retriever(search_kwargs={"k": 4})
 
+Admin operations (used by the admin panel through api.py):
+
+    pipeline.list_documents()
+    pipeline.save_and_embed(filename, data_bytes)
+    pipeline.delete_document(relative_path)
+
 You can also run it directly from the command line to (re)build the index:
 
     python ingestion.py
@@ -20,11 +26,11 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
+import threading
 from pathlib import Path
 from typing import Dict, List, Optional
-import re
-import threading
 
 from dotenv import load_dotenv
 from langchain_community.document_loaders import (
@@ -38,7 +44,6 @@ from langchain_voyageai import VoyageAIEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 # Maps file extension -> (loader class, kwargs for that loader).
-# Add an entry here to support another file type.
 LOADER_REGISTRY = {
     ".txt": (TextLoader, {"autodetect_encoding": True}),
     ".pdf": (PyPDFLoader, {}),
@@ -47,7 +52,8 @@ LOADER_REGISTRY = {
 
 MANIFEST_FILENAME = "ingestion_manifest.json"
 
-load_dotenv()
+# override=True: values in .env win over stale system environment variables.
+load_dotenv(override=True)
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
@@ -60,11 +66,6 @@ class RAGIngestionPipeline:
     """
     Loads documents, splits them into chunks, embeds them, and stores/retrieves
     them from a persistent Chroma vector store.
-
-    Think of this as the Python equivalent of a PHP class: __init__ is the
-    constructor, each method below is a method on the object, and internal
-    state (self.docs_path, self._vectorstore, etc.) is stored on the instance,
-    just like $this->property in PHP.
     """
 
     def __init__(
@@ -87,9 +88,7 @@ class RAGIngestionPipeline:
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
         self.batch_size = batch_size
-        self._lock = threading.RLock()
 
-        # Default to every extension we know how to load.
         self.file_extensions = [ext.lower() for ext in (file_extensions or list(LOADER_REGISTRY))]
         unsupported = [ext for ext in self.file_extensions if ext not in LOADER_REGISTRY]
         if unsupported:
@@ -102,8 +101,12 @@ class RAGIngestionPipeline:
         self._embeddings: Optional[VoyageAIEmbeddings] = None
         self._vectorstore: Optional[Chroma] = None
 
+        # Serialises admin operations (upload / delete) so two requests
+        # can't modify the docs folder and the manifest at the same time.
+        self._lock = threading.RLock()
+
     # ------------------------------------------------------------------ #
-    # Lazily-created embedding client (created once, reused everywhere)
+    # Lazily-created embedding client
     # ------------------------------------------------------------------ #
     @property
     def embeddings(self) -> VoyageAIEmbeddings:
@@ -133,7 +136,6 @@ class RAGIngestionPipeline:
 
     @staticmethod
     def _hash_file(path: Path) -> str:
-        """Content hash used to detect edits — same file, new content, new hash."""
         hasher = hashlib.sha256()
         with open(path, "rb") as f:
             for block in iter(lambda: f.read(65536), b""):
@@ -172,113 +174,108 @@ class RAGIngestionPipeline:
         splitter = RecursiveCharacterTextSplitter(
             chunk_size=self.chunk_size,
             chunk_overlap=self.chunk_overlap,
-            # Tries each separator in order until chunks fit chunk_size.
-            # Extra "\n\n\n"/"\n \n" entries catch the ragged line breaks
-            # PDF text extraction tends to leave behind.
             separators=["\n\n\n", "\n\n", "\n \n", "\n", ". ", " ", ""],
         )
         return splitter.split_documents(documents)
 
     # ------------------------------------------------------------------ #
-    # Public API
+    # Sync
     # ------------------------------------------------------------------ #
     def sync(self) -> Chroma:
         """
         Bring the vector store in line with what's currently in docs_path:
-          - new files get embedded
-          - changed files (different content hash) get re-embedded,
-            replacing their old chunks
-          - files removed from docs_path have their chunks removed
-          - unchanged files are skipped entirely — no re-embedding, no cost
-
-        This is what you want to call whenever you've added/edited/removed
-        source files. Safe to call every time your app starts up.
+        new files are embedded, changed files are re-embedded, deleted files
+        have their chunks removed, unchanged files are skipped.
         """
-        Path(self.persist_directory).mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            Path(self.persist_directory).mkdir(parents=True, exist_ok=True)
 
-        vectorstore = Chroma(
-            persist_directory=self.persist_directory,
-            embedding_function=self.embeddings,
-            collection_metadata={"hnsw:space": "cosine"},
-        )
-
-        manifest = self._load_manifest()
-        current_files = self._discover_files()
-
-        if not current_files:
-            raise FileNotFoundError(
-                f"No files matching {self.file_extensions} were found in '{self.docs_path}'."
+            vectorstore = Chroma(
+                persist_directory=self.persist_directory,
+                embedding_function=self.embeddings,
+                collection_metadata={"hnsw:space": "cosine"},
             )
 
-        new_or_changed = []
-        unchanged = 0
-        for rel_path, abs_path in current_files.items():
-            file_hash = self._hash_file(abs_path)
-            record = manifest.get(rel_path)
-            if record and record.get("hash") == file_hash:
-                unchanged += 1
-                continue
-            new_or_changed.append((rel_path, abs_path, file_hash))
+            manifest = self._load_manifest()
+            current_files = self._discover_files()
 
-        deleted = [rel_path for rel_path in manifest if rel_path not in current_files]
+            if not current_files and not manifest:
+                raise FileNotFoundError(
+                    f"No files matching {self.file_extensions} were found in '{self.docs_path}'."
+                )
 
-        if not new_or_changed and not deleted:
-            logger.info("No changes detected (%d file(s) unchanged). Nothing to do.", unchanged)
+            new_or_changed = []
+            unchanged = 0
+            for rel_path, abs_path in current_files.items():
+                file_hash = self._hash_file(abs_path)
+                record = manifest.get(rel_path)
+                if record and record.get("hash") == file_hash:
+                    unchanged += 1
+                    continue
+                new_or_changed.append((rel_path, abs_path, file_hash))
+
+            deleted = [rel_path for rel_path in manifest if rel_path not in current_files]
+
+            if not new_or_changed and not deleted:
+                logger.info("No changes detected (%d file(s) unchanged). Nothing to do.", unchanged)
+                self._vectorstore = vectorstore
+                return vectorstore
+
+            logger.info(
+                "Sync: %d new/changed file(s), %d deleted file(s), %d unchanged",
+                len(new_or_changed), len(deleted), unchanged,
+            )
+
+            ids_to_delete: List[str] = []
+            for rel_path, _, _ in new_or_changed:
+                old_record = manifest.get(rel_path)
+                if old_record:
+                    ids_to_delete.extend(old_record.get("chunk_ids", []))
+            for rel_path in deleted:
+                ids_to_delete.extend(manifest.get(rel_path, {}).get("chunk_ids", []))
+
+            if ids_to_delete:
+                logger.info("Removing %d stale chunk(s)", len(ids_to_delete))
+                vectorstore.delete(ids=ids_to_delete)
+
+            for rel_path, abs_path, file_hash in new_or_changed:
+                try:
+                    documents = self._load_single_file(abs_path)
+                except Exception:
+                    logger.exception("Failed to load '%s' — skipping", rel_path)
+                    continue
+
+                chunks = self._split_documents(documents)
+                chunk_ids = [f"{rel_path}::{i}" for i in range(len(chunks))]
+
+                for start in range(0, len(chunks), self.batch_size):
+                    batch = chunks[start:start + self.batch_size]
+                    batch_ids = chunk_ids[start:start + self.batch_size]
+                    try:
+                        vectorstore.add_documents(batch, ids=batch_ids)
+                    except Exception as exc:
+                        logger.exception("Failed to embed '%s'", rel_path)
+                        raise RuntimeError(f"Embedding failed for '{rel_path}'") from exc
+
+                manifest[rel_path] = {"hash": file_hash, "chunk_ids": chunk_ids}
+                logger.info("Embedded '%s' (%d chunk(s))", rel_path, len(chunks))
+
+            for rel_path in deleted:
+                manifest.pop(rel_path, None)
+                logger.info("Removed from index (file no longer exists): %s", rel_path)
+
+            self._save_manifest(manifest)
             self._vectorstore = vectorstore
+            logger.info("Sync complete.")
             return vectorstore
 
-        logger.info(
-            "Sync: %d new/changed file(s), %d deleted file(s), %d unchanged",
-            len(new_or_changed), len(deleted), unchanged,
-        )
+    def build(self, force_rebuild: bool = False) -> Chroma:
+        """Build or update the vector store (first run embeds everything, later runs sync)."""
+        if force_rebuild and os.path.exists(self.persist_directory):
+            logger.info("force_rebuild=True: removing existing store at %s", self.persist_directory)
+            shutil.rmtree(self.persist_directory)
 
-        # Remove stale chunks for anything that changed or was deleted —
-        # otherwise the old version of an edited file stays retrievable
-        # alongside the new one.
-        ids_to_delete: List[str] = []
-        for rel_path, _, _ in new_or_changed:
-            old_record = manifest.get(rel_path)
-            if old_record:
-                ids_to_delete.extend(old_record.get("chunk_ids", []))
-        for rel_path in deleted:
-            ids_to_delete.extend(manifest.get(rel_path, {}).get("chunk_ids", []))
-
-        if ids_to_delete:
-            logger.info("Removing %d stale chunk(s)", len(ids_to_delete))
-            vectorstore.delete(ids=ids_to_delete)
-
-        # Embed new/changed files, using deterministic IDs so we can find
-        # and delete these exact chunks again next time this file changes.
-        for rel_path, abs_path, file_hash in new_or_changed:
-            try:
-                documents = self._load_single_file(abs_path)
-            except Exception:
-                logger.exception("Failed to load '%s' — skipping", rel_path)
-                continue
-
-            chunks = self._split_documents(documents)
-            chunk_ids = [f"{rel_path}::{i}" for i in range(len(chunks))]
-
-            for start in range(0, len(chunks), self.batch_size):
-                batch = chunks[start:start + self.batch_size]
-                batch_ids = chunk_ids[start:start + self.batch_size]
-                try:
-                    vectorstore.add_documents(batch, ids=batch_ids)
-                except Exception as exc:
-                    logger.exception("Failed to embed '%s'", rel_path)
-                    raise RuntimeError(f"Embedding failed for '{rel_path}'") from exc
-
-            manifest[rel_path] = {"hash": file_hash, "chunk_ids": chunk_ids}
-            logger.info("Embedded '%s' (%d chunk(s))", rel_path, len(chunks))
-
-        for rel_path in deleted:
-            manifest.pop(rel_path, None)
-            logger.info("Removed from index (file no longer exists): %s", rel_path)
-
-        self._save_manifest(manifest)
-        self._vectorstore = vectorstore
-        logger.info("Sync complete.")
-        return vectorstore
+        return self.sync()
 
     # ------------------------------------------------------------------ #
     # Admin operations (used by the admin panel)
@@ -340,8 +337,8 @@ class RAGIngestionPipeline:
                 target.unlink(missing_ok=True)
                 manifest = self._load_manifest()
                 record = manifest.pop(name, None)
-                if record and record.get("chunk_ids"):
-                    self.vectorstore.delete(ids=record["chunk_ids"])
+                if record and record.get("chunk_ids") and self._vectorstore is not None:
+                    self._vectorstore.delete(ids=record["chunk_ids"])
                 self._save_manifest(manifest)
             else:
                 target.write_bytes(previous)
@@ -350,6 +347,7 @@ class RAGIngestionPipeline:
             logger.exception("Rollback failed for '%s'", name)
 
     def delete_document(self, rel_path: str) -> None:
+        """Delete the embeddings first, then the original file."""
         with self._lock:
             target = self._safe_path(rel_path)
             key = str(target.relative_to(Path(self.docs_path).resolve())).replace(os.sep, "/")
@@ -360,28 +358,12 @@ class RAGIngestionPipeline:
                 raise FileNotFoundError(rel_path)
 
             if record and record.get("chunk_ids"):
-                self.vectorstore.delete(ids=record["chunk_ids"])  # embeddings first
+                self.vectorstore.delete(ids=record["chunk_ids"])
             self._save_manifest(manifest)
             if target.exists():
-                target.unlink()  # then the original file
+                target.unlink()
 
-    def build(self, force_rebuild: bool = False) -> Chroma:
-        """
-        Build or update the vector store.
-
-        - First run: embeds every matching file in docs_path.
-        - Every later run: calls sync() — only new/changed files are
-          embedded, unchanged files are skipped, deleted files are removed.
-        - force_rebuild=True: wipes the persisted store and manifest first,
-          then re-embeds everything from scratch. Use this if you switch
-          embedding models/providers, since old and new vectors can't mix.
-        """
-        if force_rebuild and os.path.exists(self.persist_directory):
-            logger.info("force_rebuild=True: removing existing store at %s", self.persist_directory)
-            shutil.rmtree(self.persist_directory)
-
-        return self.sync()
-
+    # ------------------------------------------------------------------ #
     @property
     def vectorstore(self) -> Chroma:
         if self._vectorstore is None:

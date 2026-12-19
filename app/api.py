@@ -1,71 +1,39 @@
 """
 api.py
 
-FastAPI wrapper exposing the RAG assistant as an HTTP endpoint that your
-PHP backend (SolveSchools) can call over the network.
+FastAPI wrapper exposing the RAG assistant as an HTTP endpoint, plus admin
+endpoints (used server-to-server by the PHP admin panel) to list, upload+embed
+and delete the documents the assistant uses.
 
-Run it with:
-    uvicorn api:app --host 0.0.0.0 --port 8000
-
-Your PHP side then calls it like any other HTTP API, e.g. with cURL:
-
-    $ch = curl_init("http://<this-service-host>:8000/ask");
-    curl_setopt($ch, CURLOPT_POST, true);
-    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-    curl_setopt($ch, CURLOPT_HTTPHEADER, ["Content-Type: application/json"]);
-    curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode([
-        "question"   => "which setting should I do first?",
-        "session_id" => "user-123",   // stable per logged-in user/conversation
-    ]));
-    $response = json_decode(curl_exec($ch), true);
-    echo $response["answer"];
+Run it with (from the app/ folder):
+    uvicorn api:app --host 127.0.0.1 --port 8000
 """
 
 import logging
 import os
+import secrets
 import threading
 from typing import Dict, List
 
 from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from pydantic import BaseModel, Field
-import secrets
-from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
-from main import build_qa_chain, get_pipeline
-
-from fastapi.encoders import jsonable_encoder
-from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
-from fastapi import Request
 from starlette.concurrency import run_in_threadpool
 
+from main import build_qa_chain, get_pipeline
 
-load_dotenv()
+# override=True: values in .env win over stale system environment variables.
+load_dotenv(override=True)
 
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title="SolveSchools AI Assistant")
 
-@app.exception_handler(RequestValidationError)
-async def log_validation_errors(request: Request, exc: RequestValidationError):
-    logger.warning(
-        "422 on %s %s | content-type=%r | content-length=%r | errors=%s",
-        request.method, request.url.path,
-        request.headers.get("content-type"),
-        request.headers.get("content-length"),
-        exc.errors(),
-    )
-    return JSONResponse(status_code=422, content={"detail": jsonable_encoder(exc.errors())})
-
-# Since the browser calls this API directly (not proxied through PHP),
-# CORS must explicitly allow SolveSchools' own domain(s). Read from .env
-# so this same committed code works locally and on the VPS without any
-# code edits — only the .env file differs between environments (and .env
-# is never committed to git).
-#
-# .env should contain something like:
-#   ALLOWED_ORIGINS=http://localhost:8080,https://www.yourschoolsite.com
+# CORS: the browser calls /ask directly, so SolveSchools' own domains must be allowed.
+# Set ALLOWED_ORIGINS in .env, e.g.
+#   ALLOWED_ORIGINS=https://solveschools.com.ng,https://www.solveschools.com.ng
 _raw_origins = os.getenv(
     "ALLOWED_ORIGINS",
     "http://localhost,http://localhost:8080,https://solveschools.com.ng,https://www.solveschools.com.ng",
@@ -76,25 +44,19 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
     allow_origin_regex=r"^https://[a-zA-Z0-9-]+\.solveschools\.com\.ng$",
-    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization"],
     allow_credentials=False,
 )
 
-# Built once at process startup, reused for every request — NOT rebuilt
-# per-question. Rebuilding the whole pipeline per request would re-check
-# every file's hash and be far too slow for an HTTP endpoint.
+# Built once at startup, reused for every request.
 qa_chain = None
 
-# Per-session conversation memory: {session_id: [HumanMessage, AIMessage, ...]}
-# IMPORTANT: this is in-memory only. It resets if this process restarts,
-# and won't be shared across multiple worker processes/machines. Fine for
-# a single-instance deployment; see the note at the bottom of this file
-# for what to do once you need to scale past one process.
+# Per-session conversation memory (in-memory; resets on restart).
 _session_histories: Dict[str, List[BaseMessage]] = {}
 _history_lock = threading.Lock()
 
-MAX_HISTORY_MESSAGES = 20  # keep last N messages per session, bounds memory + token cost
+MAX_HISTORY_MESSAGES = 20
 
 
 class AskRequest(BaseModel):
@@ -117,7 +79,6 @@ def _startup() -> None:
 
 @app.get("/health")
 def health() -> dict:
-    """PHP can poll this to confirm the service is up before sending real traffic."""
     return {"status": "ok", "ready": qa_chain is not None}
 
 
@@ -149,7 +110,6 @@ def ask(payload: AskRequest) -> AskResponse:
 
 @app.delete("/sessions/{session_id}")
 def clear_session(session_id: str) -> dict:
-    """Call this when a user logs out / ends a chat, to free memory and start fresh next time."""
     with _history_lock:
         _session_histories.pop(session_id, None)
     return {"cleared": session_id}
@@ -157,6 +117,7 @@ def clear_session(session_id: str) -> dict:
 
 # ---------------------------------------------------------------------------
 # Admin endpoints (called server-to-server by the PHP admin panel)
+# Protected by ADMIN_API_KEY in .env, sent as the X-Admin-Key header.
 # ---------------------------------------------------------------------------
 ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "")
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MB
@@ -174,33 +135,9 @@ def admin_list_documents() -> dict:
     return {"documents": get_pipeline().list_documents()}
 
 
-@app.post("/admin/documents", dependencies=[Depends(require_admin)])
-def admin_upload_document(file: UploadFile = File(...)) -> dict:
-    data = file.file.read(MAX_UPLOAD_BYTES + 1)
-    if len(data) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="File is too large (max 15 MB).")
-    try:
-        return get_pipeline().save_and_embed(file.filename or "", data)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except Exception:
-        logger.exception("Upload/embedding failed for %s", file.filename)
-        raise HTTPException(status_code=500, detail="Embedding failed. Check the server logs.")
-
-
-@app.delete("/admin/documents/{path:path}", dependencies=[Depends(require_admin)])
-def admin_delete_document(path: str) -> dict:
-    try:
-        get_pipeline().delete_document(path)
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Document not found.")
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    return {"deleted": path}
-
-
+# Upload: the file is sent as the raw request body (no multipart needed).
 @app.put("/admin/documents/{filename}", dependencies=[Depends(require_admin)])
-async def admin_upload_raw(filename: str, request: Request) -> dict:
+async def admin_upload_document(filename: str, request: Request) -> dict:
     declared = request.headers.get("content-length", "")
     if declared.isdigit() and int(declared) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="File is too large (max 15 MB).")
@@ -216,3 +153,14 @@ async def admin_upload_raw(filename: str, request: Request) -> dict:
     except Exception:
         logger.exception("Upload/embedding failed for %s", filename)
         raise HTTPException(status_code=500, detail="Embedding failed. Check the server logs.")
+
+
+@app.delete("/admin/documents/{path:path}", dependencies=[Depends(require_admin)])
+def admin_delete_document(path: str) -> dict:
+    try:
+        get_pipeline().delete_document(path)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"deleted": path}
