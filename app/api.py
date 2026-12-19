@@ -34,12 +34,28 @@ import secrets
 from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
 from main import build_qa_chain, get_pipeline
 
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi import Request
+
 
 load_dotenv()
 
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title="SolveSchools AI Assistant")
+
+@app.exception_handler(RequestValidationError)
+async def log_validation_errors(request: Request, exc: RequestValidationError):
+    logger.warning(
+        "422 on %s %s | content-type=%r | content-length=%r | errors=%s",
+        request.method, request.url.path,
+        request.headers.get("content-type"),
+        request.headers.get("content-length"),
+        exc.errors(),
+    )
+    return JSONResponse(status_code=422, content={"detail": jsonable_encoder(exc.errors())})
 
 # Since the browser calls this API directly (not proxied through PHP),
 # CORS must explicitly allow SolveSchools' own domain(s). Read from .env
