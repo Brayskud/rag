@@ -38,6 +38,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi import Request
+from starlette.concurrency import run_in_threadpool
 
 
 load_dotenv()
@@ -196,3 +197,22 @@ def admin_delete_document(path: str) -> dict:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return {"deleted": path}
+
+
+@app.put("/admin/documents/{filename}", dependencies=[Depends(require_admin)])
+async def admin_upload_raw(filename: str, request: Request) -> dict:
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="File is too large (max 15 MB).")
+
+    data = await request.body()
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="File is too large (max 15 MB).")
+
+    try:
+        return await run_in_threadpool(get_pipeline().save_and_embed, filename, data)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception:
+        logger.exception("Upload/embedding failed for %s", filename)
+        raise HTTPException(status_code=500, detail="Embedding failed. Check the server logs.")
