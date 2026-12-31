@@ -48,6 +48,7 @@ LOADER_REGISTRY = {
     ".txt": (TextLoader, {"autodetect_encoding": True}),
     ".pdf": (PyPDFLoader, {}),
     ".docx": (Docx2txtLoader, {}),
+    ".md": (TextLoader, {"encoding": "utf-8"}),
 }
 
 MANIFEST_FILENAME = "ingestion_manifest.json"
@@ -176,8 +177,16 @@ class RAGIngestionPipeline:
             chunk_overlap=self.chunk_overlap,
             separators=["\n\n\n", "\n\n", "\n \n", "\n", ". ", " ", ""],
         )
-        return splitter.split_documents(documents)
-
+        sections = []
+        for doc in documents:
+            if str(doc.metadata.get("source", "")).lower().endswith(".md"):
+                for part in re.split(r"(?m)^(?=## )", doc.page_content):
+                    part = part.strip().removesuffix("---").strip()
+                    if part:
+                        sections.append(Document(page_content=part, metadata=dict(doc.metadata)))
+            else:
+                sections.append(doc)
+        return splitter.split_documents(sections)
     # ------------------------------------------------------------------ #
     # Sync
     # ------------------------------------------------------------------ #

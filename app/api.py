@@ -143,6 +143,8 @@ async def admin_upload_document(filename: str, request: Request) -> dict:
         raise HTTPException(status_code=413, detail="File is too large (max 15 MB).")
 
     data = await request.body()
+    logger.warning("Upload %s: content-length=%s received=%d",
+               filename, request.headers.get("content-length"), len(data))
     if len(data) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="File is too large (max 15 MB).")
 
