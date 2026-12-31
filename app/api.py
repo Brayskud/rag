@@ -136,7 +136,7 @@ def admin_list_documents() -> dict:
 
 
 # Upload: the file is sent as the raw request body (no multipart needed).
-@app.put("/admin/documents/{filename}", dependencies=[Depends(require_admin)])
+@app.api_route("/admin/documents/{filename}", methods=["PUT", "POST"], dependencies=[Depends(require_admin)])
 async def admin_upload_document(filename: str, request: Request) -> dict:
     declared = request.headers.get("content-length", "")
     if declared.isdigit() and int(declared) > MAX_UPLOAD_BYTES:
